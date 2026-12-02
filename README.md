@@ -18,7 +18,7 @@ Everything is deterministic: bigint micro-USDC arithmetic only, no clock, no ran
 
 The dev window (2026-12-01T20:00Z → 2026-12-02T20:00Z) is a slow grind: NVDAX dips to −96 bps early, rockets to +344 by bar ~540, then fades; TSLAX climbs steadily to +281; QQQX and SPYX barely move (+51 / +22 bps end to end). Every active house baseline loses on it — momentum −$36.40, ema-cross −$64.77, rsi-bollinger −$31.87, adx-momentum −$54.51 — while buy-and-hold makes only +$1.96, because a full-size round trip costs ~42 bps in fees, slippage and impact. So the bot is patient where it counts (the core rides the two big runs) and cheap where it trades often (the $25 sleeve). A local grid search on this window picked the parameters, and the max-min point of the grid was chosen over single-point peaks.
 
-Local grade on the dev window (`grade-local --driver process`, run twice with identical action logs): **net PnL +$6.59, 49 trades, max drawdown 1.05%** — passes the dev gate (PnL > $0) with margin and clears the ≥20 trade guardrail 2.4× over.
+Local grade on the dev window (`grade-local --driver process`, run twice with identical action logs): **net PnL +$6.79, 45 trades, max drawdown 1.05%** — passes the dev gate (PnL > $0) with margin and clears the ≥20 trade guardrail 2.25× over.
 
 ## Run it
 
