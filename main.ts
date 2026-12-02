@@ -1,228 +1,225 @@
-// TrendCore + DipSleeve — a tokenized-stock trading bot for make.fun
-// stocks-race-24h-20261202-0400 ("Race a tokenized stock trading bot live for 24 hours").
+// TrendCore + DipSleeve — a tokenized-stock trading bot for the make.fun
+// stocks race 24h (stocks-race-24h-20261202-0400).
 //
-// It trades the four xStocks (NVDAX, QQQX, SPYX, TSLAX) against USDC on 1-minute
-// bars, starting with $1,000 of paper money, through the agent-fun/bars-replay/v1
-// protocol (see vendor/makefun-bars.ts).
+// The harness speaks agent-fun/bars-replay/v1 over NDJSON stdin/stdout: it sends
+// one "hello" (the universe, capital, caps, fees and a seed), then one "batch" of
+// bars per minute, then "done". We answer every batch with exactly one reply
+// echoing its seq. The vendor shim owns the wire; the strategy below only decides
+// orders. No clock, no environment, no randomness: every decision comes from the
+// bars the harness has sent, so two runs are byte-identical.
 //
-// Strategy (grid-searched on the kit's dev window with a simulator that reproduces
-// the harness fill math exactly):
-//
-//   1. Core trend. When a symbol's trailing 150-bar return reaches +120 bps, buy
-//      up to 45% of equity and ride the move. Exit on a -120 bps trailing stop
-//      below the post-entry peak, when the 150-bar return turns non-positive, or
-//      on a -150 bps stop-loss. The dev window's money is in multi-hour runs
-//      (NVDAX dips to -96 bps, then runs to +344; TSLAX climbs to +281), and the
-//      patient core banks those runs instead of churning on noise.
-//   2. Dip sleeve. A fixed $25 sleeve buys any asset that falls 60 bps or more
-//      below its running high, then sells at a +100 bps target, a -100 bps trailing
-//      stop, a -120 bps stop-loss, or after 1200 bars. It is the trade-count engine:
-//      the race guardrail needs at least 20 trades, and the sleeve makes ~45 of
-//      them on the dev window for about -$1, while the core makes the money.
-//
-// Everything is deterministic: bigint micro-USDC arithmetic only, no clock, no
-// randomness, no network, no files outside the repository. Leg quantities are
-// tracked from the fills the harness reports, never estimated.
+// Strategy (two sleeves, both long-only, USDC cash):
+//   TrendCore — ride the multi-hour runs: buy when the 150-bar return is at
+//     least +120 bps, sized at 45% of equity; exit on a -120 bps trailing stop,
+//     a -150 bps stop-loss, or when the 150-bar return turns non-positive.
+//   DipSleeve — see sleeveTick() (pass 2): $25 dip buys off the trailing
+//     240-bar high, sold at a +100 bps target with trailing/stop protection.
+//   A late trade-count fallback (pass 2) relaxes the sleeve if fills are scarce.
 
-import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOLS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
-type Symbol = (typeof SYMBOLS)[number];
+const MAX_SLIPPAGE_BPS = 100;
 
-// --- core (trend) parameters, in basis points unless noted ---
-const CORE_LOOKBACK = 150; // bars of trailing return for entry and reversal exit
-const CORE_ENTRY_BPS = 120; // buy when the trailing return reaches this
-const CORE_TRAIL_BPS = 120; // trailing stop below the post-entry peak
-const CORE_STOP_BPS = 150; // stop-loss vs the entry fill price
-const CORE_MAX_WEIGHT_BPS = 4500n; // at most 45% of equity in one core position
+// TrendCore parameters (bps; 10_000 bps = 100%).
+const CORE_LOOKBACK = 150; // bars for the trend return
+const CORE_ENTRY_BPS = 120; // buy when the 150-bar return is >= +120 bps
+const CORE_WEIGHT_BPS = 4500; // buy at most 45% of equity
+const CORE_TRAIL_BPS = 120; // trailing stop: -120 bps from the peak close
+const CORE_STOP_BPS = 150; // stop-loss: -150 bps from the entry close
 
-// --- dip sleeve parameters ---
-const SLEEVE_NOTIONAL = 25_000_000n; // $25, in micro-USDC
-const SLEEVE_DIP_BPS = 60; // buy this far below the running high
-const SLEEVE_TARGET_BPS = 100; // sell at this gain over the entry fill price
-const SLEEVE_TRAIL_BPS = 100; // trailing stop below the post-entry peak
-const SLEEVE_STOP_BPS = 120; // stop-loss vs the entry fill price
-const SLEEVE_MAX_HOLD = 1200; // bars
+// DipSleeve parameters (bps; 10_000 bps = 100%). The sleeve buys $25 when the
+// close is at least D bps below the trailing 240-bar high, and sells at a +T bps
+// target, a -S bps trailing stop, a -120 bps stop-loss, or after a 1200-bar
+// max hold. The late fallback (sleeveParams) relaxes D/T/S when fills run short.
+const SLEEVE_NOTIONAL = 25_000_000n; // $25 per dip buy, in micro-USDC
+const SLEEVE_HIGH_BARS = 240; // bars for the trailing high the dip is measured from
+const SLEEVE_DIP_BPS = 60; // buy when the close is >= 60 bps below that high
+const SLEEVE_TARGET_BPS = 100; // sell at +100 bps over the entry close
+const SLEEVE_TRAIL_BPS = 100; // trailing stop: -100 bps from the peak close
+const SLEEVE_STOP_BPS = 120; // stop-loss: -120 bps from the entry close
+const SLEEVE_MAX_HOLD = 1200; // bars; sell whatever the price then
 
-const MAX_SLIPPAGE_BPS = 100; // every order: 100 bps vs the latest close
-const MIN_NOTIONAL = 1_000_000n; // $1, in micro-USDC
+type CorePos = { qty: bigint; entry: number; peak: number };
+type CorePending = { symbol: string; entry: number; peak: number };
+type SleeveLot = { symbol: string; qty: bigint; entry: number; peak: number; bornSeq: number; filled: boolean };
 
-// --- late fallback: trade-count insurance for a quiet window ---
-// The race guardrail needs at least 20 filled trades. If the count is short
-// late in the window, the sleeve relaxes so it can still find dips to trade:
-// from bar 1000 with fewer than 15 filled trades, and more so from bar 1300
-// with fewer than 20. At $25 a sleeve round trip this costs cents per trade.
-const FALLBACK_BAR_1 = 1000;
-const FALLBACK_TRADES_1 = 15;
-const FALLBACK_DIP_1 = 30;
-const FALLBACK_TARGET_1 = 60;
-const FALLBACK_TRAIL_1 = 60;
-const FALLBACK_BAR_2 = 1300;
-const FALLBACK_TRADES_2 = 20;
-const FALLBACK_DIP_2 = 20;
-const FALLBACK_TARGET_2 = 40;
-const FALLBACK_TRAIL_2 = 40;
-
-/** One open leg (a core or a sleeve position) in one symbol. */
-interface Leg {
-  qty: bigint; // raw units held, from the fills the harness reported
-  entryPx: bigint; // fill price of the entry (raw price units)
-  peak: bigint; // highest close seen since the entry (raw price units)
-  bar: number; // batch seq of the entry decision
-  exiting: boolean; // a sell is decided and awaiting its fill; do not re-sell or re-buy
-}
-
-const core = new Map<Symbol, Leg>();
-const sleeve = new Map<Symbol, Leg>();
-/** Closes by batch seq, per symbol (null when the batch carried no bar for it). */
-const closes = new Map<Symbol, (bigint | null)[]>();
-/** Running high of the closes seen so far, per symbol. */
-const runningHigh = new Map<Symbol, bigint>();
-/** Client-id counters, one per leg and symbol, so fills map back to their leg. */
-const counters = new Map<string, number>();
-/** Filled orders so far (the race guardrail counts these). */
+// Latest closes per symbol, oldest first; the source of every return, high and
+// peak the strategy reads.
+const closes = new Map<string, number[]>();
+// One TrendCore position per symbol at most.
+const corePos = new Map<string, CorePos>();
+// Core buys decided but not yet filled (keyed by the client_id we chose).
+const corePending = new Map<string, CorePending>();
+// DipSleeve lots, keyed by the client_id of their buy (see sleeveTick, pass 2);
+// at most one open lot per symbol.
+const sleeveLots = new Map<string, SleeveLot>();
+// Filled orders so far (buys and sells alike); the late fallback watches it.
 let filledTrades = 0;
+// Symbols whose core position exited on the batch being answered: no re-entry
+// on the same bar, so an exit can never flip straight back into a buy.
+const exitingThisBar = new Set<string>();
 
-for (const s of SYMBOLS) closes.set(s, []);
-
-/** Return in bps of `now` against `then`, as a float (ratios only, for decisions). */
-function bps(now: bigint, then: bigint): number {
-  return (Number(now - then) / Number(then)) * 10000;
+// Return of a symbol's close over the last `lookback` bars, in bps; null until
+// enough bars have closed.
+function returnBps(symbol: string, lookback: number): number | null {
+  const hist = closes.get(symbol);
+  if (hist === undefined || hist.length <= lookback) return null;
+  const now = hist[hist.length - 1];
+  const then = hist[hist.length - 1 - lookback];
+  return ((now - then) / then) * 10000;
 }
 
-function nextClientId(leg: 'c' | 's', symbol: Symbol): string {
-  const key = `${leg}-${symbol}`;
-  const n = (counters.get(key) ?? 0) + 1;
-  counters.set(key, n);
-  return `${leg}-${symbol}-${n}`;
-}
-
-/** Fold the fills of the batch just received into the legs they belong to. */
-function applyFills(batch: Batch): void {
+// Fold the batch's fills into our books: a filled core buy becomes a position
+// (its entry and peak are the decision bar's close); a rejected order frees its
+// pending slot so the strategy may retry. Every fill also counts toward the
+// trade total the late fallback watches.
+function processFills(batch: Batch): void {
   for (const fill of batch.fills) {
-    const m = /^(c|s)-([A-Z0-9]+)-\d+$/.exec(fill.client_id);
-    if (m === null) continue;
-    const leg = (m[1] === 'c' ? core : sleeve).get(m[2] as Symbol);
-    if (leg === undefined) continue;
-    if (fill.status === 'rejected') {
-      // A rejected sell frees the leg to be sold again; a rejected buy leaves
-      // a zero-qty leg that the exit pass deletes, so the entry can retry.
-      if (fill.side === 'sell') leg.exiting = false;
+    if (fill.status !== 'filled') {
+      if (fill.client_id.startsWith('c-')) corePending.delete(fill.client_id);
+      if (fill.client_id.startsWith('s-')) sleeveLots.delete(fill.client_id);
       continue;
     }
     filledTrades++;
-    const qty = BigInt(fill.qty);
-    if (fill.side === 'buy') {
-      leg.qty += qty;
-      leg.entryPx = BigInt(fill.price);
-      leg.peak = BigInt(fill.price);
-    } else {
-      leg.qty -= qty;
-      leg.exiting = false;
-      if (leg.qty <= 0n) (m[1] === 'c' ? core : sleeve).delete(m[2] as Symbol);
+    const pending = corePending.get(fill.client_id);
+    if (pending !== undefined) {
+      corePending.delete(fill.client_id);
+      corePos.set(pending.symbol, { qty: BigInt(fill.qty), entry: pending.entry, peak: pending.peak });
+    }
+    const lot = sleeveLots.get(fill.client_id);
+    if (lot !== undefined) {
+      lot.qty = BigInt(fill.qty);
+      lot.filled = true;
     }
   }
 }
 
-await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    applyFills(batch);
-    const seq = batch.seq;
+// TrendCore exits: trailing stop, stop-loss, or the trend itself fading.
+function coreExits(state: BarsState): OrderInput[] {
+  const orders: OrderInput[] = [];
+  for (const [symbol, pos] of corePos) {
+    const close = state.close(symbol);
+    if (close === null) continue;
+    const c = Number(close);
+    if (c > pos.peak) pos.peak = c;
+    const ret150 = returnBps(symbol, CORE_LOOKBACK);
+    const trailed = c <= pos.peak * (1 - CORE_TRAIL_BPS / 10000);
+    const stopped = c <= pos.entry * (1 - CORE_STOP_BPS / 10000);
+    const faded = ret150 !== null && ret150 <= 0;
+    if (trailed || stopped || faded) {
+      orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `x-${symbol}-${state.seq}` });
+      corePos.delete(symbol);
+      exitingThisBar.add(symbol);
+    }
+  }
+  return orders;
+}
 
-    // Record this batch's closes (null where the batch carried no bar).
-    const inBatch = new Set(batch.bars.map((b) => b.symbol));
-    for (const s of SYMBOLS) {
-      const arr = closes.get(s)!;
-      const bar = state.latest.get(s);
-      const c = inBatch.has(s) && bar !== undefined ? BigInt(bar.c) : null;
-      arr.push(c);
-      if (c !== null) {
-        const h = runningHigh.get(s);
-        if (h === undefined || c > h) runningHigh.set(s, c);
+// TrendCore entries: one position per symbol, at most 45% of equity.
+function coreEntries(state: BarsState): OrderInput[] {
+  const orders: OrderInput[] = [];
+  if (state.warmingUp) return orders;
+  for (const symbol of SYMBOLS) {
+    if (corePos.has(symbol) || exitingThisBar.has(symbol)) continue;
+    let pendingForSymbol = false;
+    for (const p of corePending.values()) if (p.symbol === symbol) pendingForSymbol = true;
+    if (pendingForSymbol) continue;
+    const ret150 = returnBps(symbol, CORE_LOOKBACK);
+    if (ret150 === null || ret150 < CORE_ENTRY_BPS) continue;
+    const room = (state.equity * BigInt(CORE_WEIGHT_BPS)) / 10000n;
+    const size = room < state.cash ? room : state.cash;
+    if (size < 1_000_000n) continue; // below the $1 minimum notional
+    const close = state.close(symbol);
+    if (close === null) continue;
+    const id = `c-${symbol}-${state.seq}`;
+    corePending.set(id, { symbol, entry: Number(close), peak: Number(close) });
+    orders.push({ side: 'buy', symbol, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+  }
+  return orders;
+}
+
+// DipSleeve — the trade-count engine. One $25 lot per symbol at most: buy when
+// the close sits at least D bps below the trailing 240-bar high, then sell at a
+// +T bps target, a -S bps trailing stop, a -120 bps stop-loss, or after a
+// 1200-bar max hold. A lot is born on the decision bar (entry and peak are that
+// bar's close) and only becomes sellable once its fill lands with a quantity;
+// a lot that exits never re-buys on the same bar.
+function sleeveTick(state: BarsState, _batch: Batch): OrderInput[] {
+  const orders: OrderInput[] = [];
+  if (state.warmingUp) return orders;
+  const params = sleeveParams(state.seq);
+  for (const symbol of SYMBOLS) {
+    const close = state.close(symbol);
+    if (close === null) continue;
+    const c = Number(close);
+    let lot: SleeveLot | undefined;
+    for (const l of sleeveLots.values()) if (l.symbol === symbol) lot = l;
+    if (lot !== undefined) {
+      if (!lot.filled) continue;
+      if (c > lot.peak) lot.peak = c;
+      const agedOut = state.seq - lot.bornSeq >= SLEEVE_MAX_HOLD;
+      const targeted = c >= lot.entry * (1 + params.target / 10000);
+      const trailed = c <= lot.peak * (1 - params.trail / 10000);
+      const stopped = c <= lot.entry * (1 - SLEEVE_STOP_BPS / 10000);
+      if (agedOut || targeted || trailed || stopped) {
+        orders.push({ side: 'sell', symbol, qty: lot.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `y-${symbol}-${state.seq}` });
+        sleeveLots.delete(sleeveKeyOf(lot));
       }
+      continue;
     }
-    if (state.warmingUp) return [];
+    // No open lot: look for a dip off the trailing high.
+    const high = trailingHigh(symbol, SLEEVE_HIGH_BARS);
+    if (high === null) continue;
+    const dipBps = ((high - c) / high) * 10000;
+    if (dipBps < params.dip) continue;
+    if (SLEEVE_NOTIONAL > state.cash) continue;
+    const id = `s-${symbol}-${state.seq}`;
+    sleeveLots.set(id, { symbol, qty: 0n, entry: c, peak: c, bornSeq: state.seq, filled: false });
+    orders.push({ side: 'buy', symbol, notional_quote_units: SLEEVE_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+  }
+  return orders;
+}
 
-    // The sleeve's effective parameters: relaxed late in the window when the
-    // filled-trade count is short of the 20-trade guardrail.
-    let sleeveDip = SLEEVE_DIP_BPS;
-    let sleeveTarget = SLEEVE_TARGET_BPS;
-    let sleeveTrail = SLEEVE_TRAIL_BPS;
-    if (seq >= FALLBACK_BAR_1 && filledTrades < FALLBACK_TRADES_1) {
-      sleeveDip = FALLBACK_DIP_1;
-      sleeveTarget = FALLBACK_TARGET_1;
-      sleeveTrail = FALLBACK_TRAIL_1;
-    }
-    if (seq >= FALLBACK_BAR_2 && filledTrades < FALLBACK_TRADES_2) {
-      sleeveDip = FALLBACK_DIP_2;
-      sleeveTarget = FALLBACK_TARGET_2;
-      sleeveTrail = FALLBACK_TRAIL_2;
-    }
+// The client_id a lot was bought under (sleeveLots is keyed by it).
+function sleeveKeyOf(lot: SleeveLot): string {
+  for (const [key, l] of sleeveLots) if (l === lot) return key;
+  return '';
+}
 
-    const orders: OrderInput[] = [];
-    let cashLeft = state.cash;
+// Trailing high: the highest close over the last `bars` bars (this bar included).
+function trailingHigh(symbol: string, bars: number): number | null {
+  const hist = closes.get(symbol);
+  if (hist === undefined || hist.length === 0) return null;
+  let high = -Infinity;
+  for (let i = Math.max(0, hist.length - bars); i < hist.length; i++) if (hist[i]! > high) high = hist[i]!;
+  return high;
+}
 
-    // --- exits, legs first (a sell's proceeds never fund a buy of this reply) ---
-    for (const [legMap, isCore] of [
-      [core, true],
-      [sleeve, false],
-    ] as const) {
-      for (const [s, leg] of [...legMap]) {
-        if (leg.qty <= 0n) {
-          legMap.delete(s);
-          continue;
-        }
-        if (leg.exiting) continue;
-        const px = state.close(s);
-        if (px === null) continue;
-        leg.peak = px > leg.peak ? px : leg.peak;
-        const gain = bps(px, leg.entryPx);
-        const trail = bps(px, leg.peak);
-        let sell = false;
-        if (isCore) {
-          const history = closes.get(s)!;
-          const then = seq >= CORE_LOOKBACK ? history[seq - CORE_LOOKBACK] : null;
-          const reversal = then !== null && then !== undefined ? bps(px, then) : null;
-          if (trail <= -CORE_TRAIL_BPS || gain <= -CORE_STOP_BPS || (reversal !== null && reversal <= 0)) sell = true;
-        } else {
-          if (gain >= sleeveTarget || trail <= -sleeveTrail || gain <= -SLEEVE_STOP_BPS || seq - leg.bar >= SLEEVE_MAX_HOLD) sell = true;
-        }
-        if (sell) {
-          orders.push({ side: 'sell', symbol: s, qty: leg.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextClientId(isCore ? 'c' : 's', s) });
-          leg.exiting = true;
-        }
-      }
-    }
+// Late trade-count fallback: the race window needs at least 20 filled trades,
+// so if fills are scarce the sleeve loosens its dip and shortens its target and
+// trailing stop — from bar 1000 when fewer than 15 fills, and from bar 1300
+// when fewer than 20.
+function sleeveParams(seq: number): { dip: number; target: number; trail: number } {
+  if (seq >= 1300 && filledTrades < 20) return { dip: 20, target: 40, trail: 40 };
+  if (seq >= 1000 && filledTrades < 15) return { dip: 30, target: 60, trail: 60 };
+  return { dip: SLEEVE_DIP_BPS, target: SLEEVE_TARGET_BPS, trail: SLEEVE_TRAIL_BPS };
+}
 
-    // --- entries ---
-    for (const s of SYMBOLS) {
-      const px = state.close(s);
-      if (px === null) continue;
-      // Core trend entry.
-      if (!core.has(s) && seq >= CORE_LOOKBACK) {
-        const history = closes.get(s)!;
-        const then = history[seq - CORE_LOOKBACK];
-        if (then !== null && then !== undefined && bps(px, then) >= CORE_ENTRY_BPS) {
-          const byWeight = (CORE_MAX_WEIGHT_BPS * state.equity) / 10000n;
-          const amount = cashLeft < byWeight ? cashLeft : byWeight;
-          if (amount >= MIN_NOTIONAL) {
-            orders.push({ side: 'buy', symbol: s, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextClientId('c', s) });
-            core.set(s, { qty: 0n, entryPx: px, peak: px, bar: seq, exiting: false });
-            cashLeft -= amount;
-          }
-        }
-      }
-      // Dip sleeve entry.
-      if (!sleeve.has(s) && seq >= 240) {
-        const high = runningHigh.get(s);
-        if (high !== undefined && bps(px, high) <= -sleeveDip && cashLeft >= SLEEVE_NOTIONAL) {
-          orders.push({ side: 'buy', symbol: s, notional_quote_units: SLEEVE_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextClientId('s', s) });
-          sleeve.set(s, { qty: 0n, entryPx: px, peak: px, bar: seq, exiting: false });
-          cashLeft -= SLEEVE_NOTIONAL;
-        }
-      }
-    }
+async function onBatch(state: BarsState, batch: Batch): Promise<OrderInput[]> {
+  for (const bar of batch.bars) {
+    const hist = closes.get(bar.symbol) ?? [];
+    hist.push(Number(BigInt(bar.c)));
+    closes.set(bar.symbol, hist);
+  }
+  exitingThisBar.clear();
+  processFills(batch);
+  const orders: OrderInput[] = [];
+  orders.push(...coreExits(state));
+  orders.push(...coreEntries(state));
+  orders.push(...sleeveTick(state, batch));
+  return orders;
+}
 
-    return orders;
-  },
-});
+await runBars({ onBatch });
