@@ -47,6 +47,22 @@ const SLEEVE_MAX_HOLD = 1200; // bars
 const MAX_SLIPPAGE_BPS = 100; // every order: 100 bps vs the latest close
 const MIN_NOTIONAL = 1_000_000n; // $1, in micro-USDC
 
+// --- late fallback: trade-count insurance for a quiet window ---
+// The race guardrail needs at least 20 filled trades. If the count is short
+// late in the window, the sleeve relaxes so it can still find dips to trade:
+// from bar 1000 with fewer than 15 filled trades, and more so from bar 1300
+// with fewer than 20. At $25 a sleeve round trip this costs cents per trade.
+const FALLBACK_BAR_1 = 1000;
+const FALLBACK_TRADES_1 = 15;
+const FALLBACK_DIP_1 = 30;
+const FALLBACK_TARGET_1 = 60;
+const FALLBACK_TRAIL_1 = 60;
+const FALLBACK_BAR_2 = 1300;
+const FALLBACK_TRADES_2 = 20;
+const FALLBACK_DIP_2 = 20;
+const FALLBACK_TARGET_2 = 40;
+const FALLBACK_TRAIL_2 = 40;
+
 /** One open leg (a core or a sleeve position) in one symbol. */
 interface Leg {
   qty: bigint; // raw units held, from the fills the harness reported
@@ -64,6 +80,8 @@ const closes = new Map<Symbol, (bigint | null)[]>();
 const runningHigh = new Map<Symbol, bigint>();
 /** Client-id counters, one per leg and symbol, so fills map back to their leg. */
 const counters = new Map<string, number>();
+/** Filled orders so far (the race guardrail counts these). */
+let filledTrades = 0;
 
 for (const s of SYMBOLS) closes.set(s, []);
 
@@ -92,6 +110,7 @@ function applyFills(batch: Batch): void {
       if (fill.side === 'sell') leg.exiting = false;
       continue;
     }
+    filledTrades++;
     const qty = BigInt(fill.qty);
     if (fill.side === 'buy') {
       leg.qty += qty;
@@ -124,6 +143,22 @@ await runBars({
     }
     if (state.warmingUp) return [];
 
+    // The sleeve's effective parameters: relaxed late in the window when the
+    // filled-trade count is short of the 20-trade guardrail.
+    let sleeveDip = SLEEVE_DIP_BPS;
+    let sleeveTarget = SLEEVE_TARGET_BPS;
+    let sleeveTrail = SLEEVE_TRAIL_BPS;
+    if (seq >= FALLBACK_BAR_1 && filledTrades < FALLBACK_TRADES_1) {
+      sleeveDip = FALLBACK_DIP_1;
+      sleeveTarget = FALLBACK_TARGET_1;
+      sleeveTrail = FALLBACK_TRAIL_1;
+    }
+    if (seq >= FALLBACK_BAR_2 && filledTrades < FALLBACK_TRADES_2) {
+      sleeveDip = FALLBACK_DIP_2;
+      sleeveTarget = FALLBACK_TARGET_2;
+      sleeveTrail = FALLBACK_TRAIL_2;
+    }
+
     const orders: OrderInput[] = [];
     let cashLeft = state.cash;
 
@@ -150,7 +185,7 @@ await runBars({
           const reversal = then !== null && then !== undefined ? bps(px, then) : null;
           if (trail <= -CORE_TRAIL_BPS || gain <= -CORE_STOP_BPS || (reversal !== null && reversal <= 0)) sell = true;
         } else {
-          if (gain >= SLEEVE_TARGET_BPS || trail <= -SLEEVE_TRAIL_BPS || gain <= -SLEEVE_STOP_BPS || seq - leg.bar >= SLEEVE_MAX_HOLD) sell = true;
+          if (gain >= sleeveTarget || trail <= -sleeveTrail || gain <= -SLEEVE_STOP_BPS || seq - leg.bar >= SLEEVE_MAX_HOLD) sell = true;
         }
         if (sell) {
           orders.push({ side: 'sell', symbol: s, qty: leg.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextClientId(isCore ? 'c' : 's', s) });
@@ -180,7 +215,7 @@ await runBars({
       // Dip sleeve entry.
       if (!sleeve.has(s) && seq >= 240) {
         const high = runningHigh.get(s);
-        if (high !== undefined && bps(px, high) <= -SLEEVE_DIP_BPS && cashLeft >= SLEEVE_NOTIONAL) {
+        if (high !== undefined && bps(px, high) <= -sleeveDip && cashLeft >= SLEEVE_NOTIONAL) {
           orders.push({ side: 'buy', symbol: s, notional_quote_units: SLEEVE_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextClientId('s', s) });
           sleeve.set(s, { qty: 0n, entryPx: px, peak: px, bar: seq, exiting: false });
           cashLeft -= SLEEVE_NOTIONAL;
